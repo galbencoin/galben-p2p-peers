@@ -112,12 +112,19 @@ func (g *Guard) InterceptPeerDial(id peer.ID) bool {
 	r := g.records[id]
 	return r == nil || !time.Now().Before(r.until)
 }
-func (g *Guard) InterceptAddrDial(id peer.ID, _ ma.Multiaddr) bool { return g.InterceptPeerDial(id) }
-func (g *Guard) InterceptAccept(_ network.ConnMultiaddrs) bool     { return true }
-func (g *Guard) InterceptSecured(_ network.Direction, id peer.ID, _ network.ConnMultiaddrs) bool {
-	return g.InterceptPeerDial(id)
+func (g *Guard) InterceptAddrDial(id peer.ID, addr ma.Multiaddr) bool {
+	return (!g.cfg.LocalOnly || LoopbackAddress(addr)) && g.InterceptPeerDial(id)
+}
+func (g *Guard) InterceptAccept(c network.ConnMultiaddrs) bool {
+	return !g.cfg.LocalOnly || LoopbackAddress(c.LocalMultiaddr()) && LoopbackAddress(c.RemoteMultiaddr())
+}
+func (g *Guard) InterceptSecured(_ network.Direction, id peer.ID, c network.ConnMultiaddrs) bool {
+	return g.InterceptAccept(c) && g.InterceptPeerDial(id)
 }
 func (g *Guard) InterceptUpgraded(c network.Conn) (bool, control.DisconnectReason) {
+	if !g.InterceptAccept(c) {
+		return false, 0
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if r := g.records[c.RemotePeer()]; r != nil && time.Now().Before(r.until) {
