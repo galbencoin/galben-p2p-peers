@@ -48,8 +48,14 @@ func (g *Guard) get(id peer.ID) *record {
 func (g *Guard) Sweep() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+records:
 	for id, r := range g.records {
 		if time.Since(r.last) > time.Hour && time.Now().After(r.until) {
+			for _, n := range r.active {
+				if n > 0 {
+					continue records
+				}
+			}
 			delete(g.records, id)
 		}
 	}

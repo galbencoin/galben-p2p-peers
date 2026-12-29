@@ -34,6 +34,8 @@ The subnet limit is relaxed when the node still has fewer outbound connections t
 | Full block | 2 at a time |
 | Compact block, block transactions | 8 at a time for each type |
 
+Rate limits allow an initial burst up to the listed count and refill continuously. For example, status requests regain one token every ten seconds. Concurrent limits are independent for each message type.
+
 ## Penalties
 
 `Penalize` adds points for the faults of a peer within the last 10 minutes.
@@ -41,7 +43,7 @@ The subnet limit is relaxed when the node still has fewer outbound connections t
 - At 50 points it returns true, and the caller must close the connection.
 - At 100 points the peer is also blocked for one hour. The block covers inbound and outbound connections.
 
-Penalties stay in memory and apply only to the local node. `Sweep` removes records that have been inactive for more than one hour.
+Penalties stay in memory and apply only to the local node. `Sweep` removes records that have been inactive for more than one hour, provided the ban has expired and no concurrent request slots are in use.
 
 ## Local-only mode
 
