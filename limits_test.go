@@ -112,6 +112,79 @@ func TestSubnetGracePeriod(t *testing.T) {
 	}
 }
 
+func TestSubnetBoundaries(t *testing.T) {
+	out := network.DirOutbound
+	for _, tc := range []struct {
+		name, first, same, other string
+	}{
+		{"IPv4", "/ip4/10.1.0.1", "/ip4/10.1.128.1", "/ip4/10.0.0.1"},
+		{"IPv6", "/ip6/2001:db8:1::1", "/ip6/2001:db8:1:8000::1", "/ip6/2001:db8::1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := New(limits())
+			checkAdmission(t, g, connection("first", tc.first, out), true)
+			checkAdmission(t, g, connection("same", tc.same, out), false)
+			checkAdmission(t, g, connection("other", tc.other, out), true)
+		})
+	}
+	cfg := limits()
+	cfg.MaxOutboundPeersPerIPv4Subnet = 2
+	g := New(cfg)
+	// Each family has its own limit and does not count toward the other one.
+	for i, tc := range []struct {
+		addr string
+		want bool
+	}{
+		{"/ip4/10.1.0.1", true}, {"/ip4/10.1.0.2", true}, {"/ip4/10.1.0.3", false},
+		{"/ip6/2001:db8:1::1", true}, {"/ip6/2001:db8:1::2", false},
+	} {
+		checkAdmission(t, g, connection(fmt.Sprint(i), tc.addr, out), tc.want)
+	}
+}
+
+func TestMixedConnectionCount(t *testing.T) {
+	in, out := network.DirInbound, network.DirOutbound
+	cfg := limits()
+	cfg.MaxInbound = 2
+	g := New(cfg)
+	checkAdmission(t, g, connection("out 1", "/ip4/10.1.0.1", out), true)
+	checkAdmission(t, g, connection("out 2", "/ip4/10.2.0.1", out), true)
+	checkAdmission(t, g, connection("in 1", "/ip4/10.3.0.1", in), true)
+	checkAdmission(t, g, connection("in 2", "/ip4/10.4.0.1", in), true)
+	checkAdmission(t, g, connection("in 3", "/ip4/10.5.0.1", in), false)
+
+	// Stale entries must not hide open connections from the count.
+	cfg = limits()
+	cfg.MaxInbound, cfg.MaxPeers = 5, 9
+	g = New(cfg)
+	var closing []*trackedConn
+	for i := range 5 {
+		c := connection(fmt.Sprint(i), fmt.Sprintf("/ip4/10.0.0.%d", i+1), in)
+		checkAdmission(t, g, c, true)
+		if i < 2 {
+			closing = append(closing, c)
+		}
+	}
+	for _, c := range closing {
+		c.closed = true
+	}
+	checkAdmission(t, g, connection("6", "/ip4/10.0.1.1", in), true)
+	if len(g.connections) != 4 {
+		t.Fatal("closed connections retained", len(g.connections))
+	}
+	checkAdmission(t, g, connection("7", "/ip4/10.0.1.2", in), true)
+	checkAdmission(t, g, connection("8", "/ip4/10.0.1.3", in), false)
+}
+
+func TestRejectedConnections(t *testing.T) {
+	g := New(limits())
+	c := connection("banned", "/ip4/10.1.0.1", network.DirInbound)
+	g.Penalize(c.RemotePeer(), 100)
+	checkAdmission(t, g, c, false)
+	checkAdmission(t, g, connection("other", "/ip4/10.1.0.1", network.DirInbound), true)
+	checkAdmission(t, g, connection("name", "/dns4/example.invalid", network.DirInbound), false)
+}
+
 func TestConcurrentAdmission(t *testing.T) {
 	g := New(limits())
 	var wg sync.WaitGroup
@@ -160,6 +233,23 @@ func TestSweepRetainsActiveRequests(t *testing.T) {
 		g.Sweep()
 		if len(g.records) != 0 {
 			t.Fatal("idle record retained")
+		}
+	})
+}
+
+func TestSweepRetainsRecentFaults(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := New(limits())
+		g.Penalize("a", 40)
+		for range 6 {
+			g.Begin("a", p2p.MessageStatus)
+		}
+		g.Sweep()
+		if _, ok := g.Begin("a", p2p.MessageStatus); ok {
+			t.Fatal("request budget reset")
+		}
+		if !g.Penalize("a", 10) {
+			t.Fatal("fault points lost")
 		}
 	})
 }

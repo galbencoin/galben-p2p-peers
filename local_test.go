@@ -44,6 +44,7 @@ func TestLoopbackGate(t *testing.T) {
 		{"/dns4/localhost/tcp/28444", false},
 		{"/dnsaddr/example.invalid", false},
 		{"/ip4/127.0.0.1/tcp/28444/p2p-circuit", false},
+		{"/ip4/127.0.0.1/udp/28444/quic-v1/p2p-circuit", false},
 		{"/ip4/127.0.0.1/udp/28444", false},
 	} {
 		a := ma.StringCast(tc.addr)
@@ -61,5 +62,19 @@ func TestLoopbackGate(t *testing.T) {
 	}
 	if guard.InterceptAccept(endpoints{ma.StringCast("/ip4/0.0.0.0/tcp/28444"), local}) {
 		t.Fatal("wildcard accepted")
+	}
+}
+
+func TestLoopbackAddresses(t *testing.T) {
+	var addrs []ma.Multiaddr
+	for _, s := range []string{"/ip4/10.0.0.1/tcp/1", "/ip4/127.0.0.1/tcp/1", "/dns4/localhost/tcp/1", "/ip6/::1/udp/1/quic-v1"} {
+		addrs = append(addrs, ma.StringCast(s))
+	}
+	got := LoopbackAddresses(addrs)
+	if len(got) != 2 || !got[0].Equal(addrs[1]) || !got[1].Equal(addrs[3]) {
+		t.Fatal(got)
+	}
+	if got = LoopbackAddresses(addrs[:1]); len(got) != 0 {
+		t.Fatal(got)
 	}
 }
