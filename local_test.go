@@ -1,3 +1,5 @@
+// Loopback filter of the local-only mode.
+
 package peers
 
 import (

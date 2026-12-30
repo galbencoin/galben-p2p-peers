@@ -1,3 +1,5 @@
+// Request limits, penalties and expiry of a ban.
+
 package peers
 
 import (

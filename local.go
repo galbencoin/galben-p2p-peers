@@ -24,6 +24,7 @@ func LoopbackAddress(a ma.Multiaddr) bool {
 	return len(p) == 3 && p[1].Code == ma.P_UDP && p[2].Code == ma.P_QUIC_V1
 }
 
+// LoopbackAddresses returns only the addresses accepted by LoopbackAddress.
 func LoopbackAddresses(addrs []ma.Multiaddr) []ma.Multiaddr {
 	var out []ma.Multiaddr
 	for _, addr := range addrs {

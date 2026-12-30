@@ -49,11 +49,72 @@ Penalties stay in memory and apply only to the local node. `Sweep` removes recor
 
 With `LocalOnly` enabled, the guard rejects any connection that does not use loopback addresses on both sides. `LoopbackAddress` accepts only literal loopback TCP and QUIC v1 endpoints. It rejects DNS names, relays and IPv4-mapped IPv6 addresses.
 
+## Flow
+
+```text
+dial:     InterceptPeerDial -> InterceptAddrDial -> connect
+accept:   InterceptAccept
+both:     handshake -> InterceptSecured -> InterceptUpgraded -> registered connection
+request:  Begin(peer, type) -> serve -> returned function
+fault:    Penalize -> disconnect at 50 points, one-hour ban at 100
+close:    Remove
+```
+
+## Ports and adapters
+
+| Port | Direction | Detail |
+| --- | --- | --- |
+| `connmgr.ConnectionGater` from libp2p | Implemented by `Guard` | The `Intercept` methods. `galben-p2p-transport` installs the guard in the host. |
+| `config.P2P` | Input | Connection limits and local-only mode |
+
+| Consumer | Uses |
+| --- | --- |
+| `galben-p2p-transport` | Creates the guard, and calls `Penalize` through `Transport.Fault` |
+| `galben-p2p-service` | `Begin` for each request, `Remove` and `Sweep` |
+| `galben-p2p-discovery` | `LoopbackAddress` and `LoopbackAddresses` |
+
+## Example
+
+```go
+package peers_test
+
+import (
+	"galben.org/node/internal/config"
+	"galben.org/node/internal/p2p"
+	"galben.org/node/internal/p2p/peers"
+	"github.com/libp2p/go-libp2p/core/peer"
+)
+
+// serve answers a block request if the peer is within its limits.
+func serve(g *peers.Guard, id peer.ID, answer func() error) (disconnect bool) {
+	done, ok := g.Begin(id, p2p.MessageGetBlock)
+	if !ok {
+		return g.Penalize(id, 20)
+	}
+	defer done()
+	if answer() != nil {
+		return g.Penalize(id, 10)
+	}
+	return false
+}
+
+func newGuard(c config.P2P) *peers.Guard { return peers.New(c) }
+```
+
 ## Requirements
 
 - Go 1.27.4 or later, as specified in `go.mod`.
 - The Galben module versions pinned in `go.mod`, from the module cache or a configured proxy. To work on several modules together, add their sibling checkouts to a local Go workspace.
 - The libp2p modules pinned in `go.mod`.
+
+## Build
+
+This is a library, so `go build` only checks that it compiles. Build it once for each profile:
+
+```sh
+go build ./...
+go build -tags=testnet ./...
+```
 
 ## Testing
 

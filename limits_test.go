@@ -1,3 +1,5 @@
+// Connection limits by total, address and subnet.
+
 package peers
 
 import (

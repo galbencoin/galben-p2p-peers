@@ -1,3 +1,5 @@
+// Package peers decides which connections and requests are accepted from each
+// peer.
 package peers
 
 import (
@@ -15,16 +17,23 @@ import (
 	"golang.org/x/time/rate"
 )
 
+// fault is one penalty and the moment it was applied.
 type fault struct {
 	at     time.Time
 	points int
 }
+
+// record holds the behavior of one peer: recent faults, end of the ban,
+// requests in progress and rate limiters by message type.
 type record struct {
 	faults      []fault
 	until, last time.Time
 	active      map[byte]int
 	rates       map[byte]*rate.Limiter
 }
+
+// Guard implements the connection gater of libp2p and the request limits. It
+// is safe for concurrent use.
 type Guard struct {
 	mu          sync.Mutex
 	cfg         config.P2P
@@ -33,9 +42,13 @@ type Guard struct {
 	start       time.Time
 }
 
+// New creates a guard with the configured limits.
 func New(c config.P2P) *Guard {
 	return &Guard{cfg: c, connections: map[string]network.Conn{}, records: map[peer.ID]*record{}, start: time.Now()}
 }
+
+// get returns the record of a peer, creating it if needed. The caller holds
+// mu.
 func (g *Guard) get(id peer.ID) *record {
 	r := g.records[id]
 	if r == nil {
@@ -45,6 +58,8 @@ func (g *Guard) get(id peer.ID) *record {
 	r.last = time.Now()
 	return r
 }
+
+// Sweep removes the records of peers that have been inactive for an hour.
 func (g *Guard) Sweep() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -60,6 +75,9 @@ records:
 		}
 	}
 }
+
+// Penalize adds points to a peer and reports whether to disconnect it. The
+// points of the last ten minutes add up, and reaching 100 also starts a ban.
 func (g *Guard) Penalize(id peer.ID, n int) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -79,6 +97,9 @@ func (g *Guard) Penalize(id peer.ID, n int) bool {
 	}
 	return sum >= 50
 }
+
+// Begin decides whether a peer can start a request of type t. The caller must
+// call the returned function at the end if the result is true.
 func (g *Guard) Begin(id peer.ID, t byte) (func(), bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -96,6 +117,7 @@ func (g *Guard) Begin(id peer.ID, t byte) (func(), bool) {
 	case p2p.MessageGetMempool:
 		count = 10
 		period = time.Second
+	// The remaining requests are limited by concurrency instead of rate.
 	default:
 		maxActive := 8
 		if t == p2p.MessageGetBlock {
@@ -112,21 +134,32 @@ func (g *Guard) Begin(id peer.ID, t byte) (func(), bool) {
 	}
 	return func() {}, r.rates[t].Allow()
 }
+
+// InterceptPeerDial rejects banned peers before dialing them.
 func (g *Guard) InterceptPeerDial(id peer.ID) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	r := g.records[id]
 	return r == nil || !time.Now().Before(r.until)
 }
+
+// InterceptAddrDial also rejects external addresses in local-only mode.
 func (g *Guard) InterceptAddrDial(id peer.ID, addr ma.Multiaddr) bool {
 	return (!g.cfg.LocalOnly || LoopbackAddress(addr)) && g.InterceptPeerDial(id)
 }
+
+// InterceptAccept filters inbound connections before the handshake.
 func (g *Guard) InterceptAccept(c network.ConnMultiaddrs) bool {
 	return !g.cfg.LocalOnly || LoopbackAddress(c.LocalMultiaddr()) && LoopbackAddress(c.RemoteMultiaddr())
 }
+
+// InterceptSecured runs once the identity of the peer is known.
 func (g *Guard) InterceptSecured(_ network.Direction, id peer.ID, c network.ConnMultiaddrs) bool {
 	return g.InterceptAccept(c) && g.InterceptPeerDial(id)
 }
+
+// InterceptUpgraded applies the connection limits to an established
+// connection and registers it if it is accepted.
 func (g *Guard) InterceptUpgraded(c network.Conn) (bool, control.DisconnectReason) {
 	if !g.InterceptAccept(c) {
 		return false, 0
@@ -140,10 +173,14 @@ func (g *Guard) InterceptUpgraded(c network.Conn) (bool, control.DisconnectReaso
 	if e != nil {
 		return false, 0
 	}
+	// Outbound connections are spread over different subnets, so that a
+	// single operator cannot surround the node.
 	mask, limit := net.CIDRMask(48, 128), g.cfg.MaxOutboundPeersPerIPv6Subnet
 	if ip.To4() != nil {
 		mask, limit = net.CIDRMask(16, 32), g.cfg.MaxOutboundPeersPerIPv4Subnet
 	}
+	// Count outbound connections, those with the same address and those in
+	// the same subnet.
 	out, same, group := 0, 0, 0
 	for key, other := range g.connections {
 		if other.IsClosed() {
@@ -163,10 +200,14 @@ func (g *Guard) InterceptUpgraded(c network.Conn) (bool, control.DisconnectReaso
 	}
 	n := len(g.connections)
 	inbound := c.Stat().Direction == network.DirInbound
+	// The subnet limit gives way when the node has been running for a minute
+	// and still has too few outbound connections.
 	if n >= g.cfg.MaxPeers || same >= g.cfg.MaxPeersPerIP || inbound && n-out >= g.cfg.MaxInbound || !inbound && (out >= g.cfg.MaxOutbound || group >= limit && (out >= g.cfg.MinOutbound || time.Since(g.start) < time.Minute)) {
 		return false, 0
 	}
 	g.connections[c.ID()] = c
 	return true, 0
 }
+
+// Remove forgets a closed connection.
 func (g *Guard) Remove(c network.Conn) { g.mu.Lock(); delete(g.connections, c.ID()); g.mu.Unlock() }
