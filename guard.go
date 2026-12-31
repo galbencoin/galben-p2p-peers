@@ -3,6 +3,7 @@
 package peers
 
 import (
+	"log/slog"
 	"net"
 	"sync"
 	"time"
@@ -40,6 +41,7 @@ type Guard struct {
 	connections map[string]network.Conn
 	records     map[peer.ID]*record
 	start       time.Time
+	logger      *slog.Logger
 }
 
 // New creates a guard with the configured limits.
@@ -63,6 +65,7 @@ func (g *Guard) get(id peer.ID) *record {
 func (g *Guard) Sweep() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	before := len(g.records)
 records:
 	for id, r := range g.records {
 		if time.Since(r.last) > time.Hour && time.Now().After(r.until) {
@@ -73,6 +76,9 @@ records:
 			}
 			delete(g.records, id)
 		}
+	}
+	if removed := before - len(g.records); removed != 0 {
+		g.log().Debug("[p2p-peers] Inactive peer records removed", "removed", removed, "records", len(g.records))
 	}
 }
 
@@ -91,9 +97,11 @@ func (g *Guard) Penalize(id peer.ID, n int) bool {
 	for _, f := range r.faults {
 		sum += f.points
 	}
+	g.log().Debug("[p2p-peers] Peer penalized", "peer_id", id.String(), "points", n, "total", sum)
 	if sum >= 100 {
 		r.until = now.Add(time.Hour)
 		r.faults = nil
+		g.log().Info("[p2p-peers] Peer banned", "peer_id", id.String(), "points", sum, "until", r.until.UTC())
 	}
 	return sum >= 50
 }
@@ -124,6 +132,7 @@ func (g *Guard) Begin(id peer.ID, t byte) (func(), bool) {
 			maxActive = 2
 		}
 		if r.active[t] >= maxActive {
+			g.refuse(id, t)
 			return nil, false
 		}
 		r.active[t]++
@@ -132,7 +141,11 @@ func (g *Guard) Begin(id peer.ID, t byte) (func(), bool) {
 	if r.rates[t] == nil {
 		r.rates[t] = rate.NewLimiter(rate.Limit(float64(count)/period.Seconds()), count)
 	}
-	return func() {}, r.rates[t].Allow()
+	ok := r.rates[t].Allow()
+	if !ok {
+		g.refuse(id, t)
+	}
+	return func() {}, ok
 }
 
 // InterceptPeerDial rejects banned peers before dialing them.
@@ -140,7 +153,11 @@ func (g *Guard) InterceptPeerDial(id peer.ID) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	r := g.records[id]
-	return r == nil || !time.Now().Before(r.until)
+	ok := r == nil || !time.Now().Before(r.until)
+	if !ok {
+		g.log().Debug("[p2p-peers] Banned peer blocked", "peer_id", id.String(), "until", r.until.UTC())
+	}
+	return ok
 }
 
 // InterceptAddrDial also rejects external addresses in local-only mode.
@@ -162,16 +179,16 @@ func (g *Guard) InterceptSecured(_ network.Direction, id peer.ID, c network.Conn
 // connection and registers it if it is accepted.
 func (g *Guard) InterceptUpgraded(c network.Conn) (bool, control.DisconnectReason) {
 	if !g.InterceptAccept(c) {
-		return false, 0
+		return g.reject(c, "external_address"), 0
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if r := g.records[c.RemotePeer()]; r != nil && time.Now().Before(r.until) {
-		return false, 0
+		return g.reject(c, "banned"), 0
 	}
 	ip, e := manet.ToIP(c.RemoteMultiaddr())
 	if e != nil {
-		return false, 0
+		return g.reject(c, "unknown_address"), 0
 	}
 	// Outbound connections are spread over different subnets, so that a
 	// single operator cannot surround the node.
@@ -203,9 +220,12 @@ func (g *Guard) InterceptUpgraded(c network.Conn) (bool, control.DisconnectReaso
 	// The subnet limit gives way when the node has been running for a minute
 	// and still has too few outbound connections.
 	if n >= g.cfg.MaxPeers || same >= g.cfg.MaxPeersPerIP || inbound && n-out >= g.cfg.MaxInbound || !inbound && (out >= g.cfg.MaxOutbound || group >= limit && (out >= g.cfg.MinOutbound || time.Since(g.start) < time.Minute)) {
-		return false, 0
+		return g.reject(c, g.limitReason(n, same, out, inbound)), 0
 	}
 	g.connections[c.ID()] = c
+	if g.logger != nil {
+		g.logger.Debug("[p2p-peers] Connection accepted", "peer_id", c.RemotePeer().String(), "direction", c.Stat().Direction.String(), "connections", n+1, "max_peers", g.cfg.MaxPeers)
+	}
 	return true, 0
 }
 

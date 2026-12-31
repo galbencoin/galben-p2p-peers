@@ -66,6 +66,7 @@ close:    Remove
 | --- | --- | --- |
 | `connmgr.ConnectionGater` from libp2p | Implemented by `Guard` | The `Intercept` methods. `galben-p2p-transport` installs the guard in the host. |
 | `config.P2P` | Input | Connection limits and local-only mode |
+| `*slog.Logger` in `NewWithLogger` | Outbound, optional | `[p2p-peers]` messages about limits, penalties and bans, without addresses |
 
 | Consumer | Uses |
 | --- | --- |
